@@ -373,6 +373,9 @@ fn process_command_line(pid: u32) -> Option<String> {
     })
 }
 
+// No unit test may call `set_registry_lock_wait`: unit tests share one process,
+// so it would change the bound of every test running at the same time. The test
+// that needs it is `tests/registry_lock_process_wait.rs`, a separate binary.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -557,26 +560,6 @@ mod tests {
             .to_string();
         assert!(nested.contains("already held on this thread"), "{nested}");
         assert!(nested.contains("to nest"), "{nested}");
-    }
-
-    /// The internal acquisitions tmux-router takes (here `with_registry`) are
-    /// bounded too, by the process-wide policy.
-    #[test]
-    fn internal_acquisitions_use_the_process_policy_bound() {
-        let dir = tempfile::tempdir().unwrap();
-        let registry = dir.path().join("sessions.json");
-        // Only this test changes the process policy. Every other test either
-        // passes its own policy or takes an uncontended lock, which the bound
-        // does not affect.
-        set_registry_lock_wait(RegistryLockWait::bounded(Duration::from_millis(30)));
-        let error = while_held_elsewhere(&registry, || {
-            crate::registry::with_registry(&registry, |_| Ok(())).unwrap_err()
-        });
-        set_registry_lock_wait(RegistryLockWait::default());
-        let exceeded = error
-            .downcast_ref::<RegistryLockWaitExceeded>()
-            .unwrap_or_else(|| panic!("a typed wait-exceeded error: {error:#}"));
-        assert_eq!(exceeded.purpose, DEFAULT_REGISTRY_LOCK_PURPOSE);
     }
 
     static HEARTBEATS: AtomicUsize = AtomicUsize::new(0);
