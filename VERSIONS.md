@@ -1,5 +1,14 @@
 # Versions
 
+## Unreleased
+
+- **A held registry lock names its holder while other locks churn.**
+  The kernel rebuilds `/proc/locks` for each `read(2)`, so an unrelated lock
+  released in the middle of a pass could make that pass skip the held lock, and
+  `RegistryLockWaitExceeded` reported `unknown (no /proc/locks entry)`. When a
+  pass shows no holder, the file is now read again up to 10 times, 1 ms apart.
+  A pass that shows the holder is still the only read.
+
 ## 0.3.24 (2026-11-06)
 
 - **The Release workflow can create the GitHub Release (`#tmuxrouterreleaseperms`).** The publish job grants `contents: write`, so Create GitHub Release is not rejected with HTTP 403 on a tag that contains this workflow.

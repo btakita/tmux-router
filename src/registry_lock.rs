@@ -40,6 +40,11 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 const FIRST_BACKOFF: Duration = Duration::from_millis(2);
 const MAX_BACKOFF: Duration = Duration::from_millis(50);
 
+/// How many times `/proc/locks` is read again when it shows no holder for a
+/// lock that was just seen held, and the pause before each of those reads.
+const HOLDER_REREADS: usize = 10;
+const HOLDER_REREAD_PAUSE: Duration = Duration::from_millis(1);
+
 /// How an acquisition waits for a held lock.
 #[derive(Debug, Clone, Copy)]
 pub struct RegistryLockWait {
@@ -269,10 +274,8 @@ fn lock_within(file: &File, lock_path: &Path, purpose: &str, wait: RegistryLockW
 
 fn describe_holders(lock_path: &Path) -> String {
     let pids = lock_file_inode(lock_path)
-        .and_then(|inode| {
-            std::fs::read_to_string("/proc/locks")
-                .ok()
-                .map(|locks| flock_holder_pids(&locks, inode))
+        .map(|inode| {
+            holder_pids_with_rereads(inode, || std::fs::read_to_string("/proc/locks").ok())
         })
         .unwrap_or_default();
     if pids.is_empty() {
@@ -285,6 +288,33 @@ fn describe_holders(lock_path: &Path) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// The holders of the lock on `inode`, which the caller just saw held.
+///
+/// The kernel builds `/proc/locks` afresh for each `read(2)` and resumes by
+/// position in the list, so when an unrelated lock listed earlier is released
+/// between two reads of one pass, the list shifts and the pass skips a line.
+/// A pass without a holder is therefore not proof that there is none: read
+/// again, up to [`HOLDER_REREADS`] times. The first pass that shows a holder
+/// ends the search, and a file that cannot be read is not retried.
+fn holder_pids_with_rereads(
+    inode: u64,
+    mut read_locks: impl FnMut() -> Option<String>,
+) -> Vec<u32> {
+    for reread in 0..=HOLDER_REREADS {
+        if reread > 0 {
+            std::thread::sleep(HOLDER_REREAD_PAUSE);
+        }
+        let Some(locks) = read_locks() else {
+            break;
+        };
+        let pids = flock_holder_pids(&locks, inode);
+        if !pids.is_empty() {
+            return pids;
+        }
+    }
+    Vec::new()
 }
 
 #[cfg(unix)]
@@ -395,6 +425,92 @@ mod tests {
 ";
         assert_eq!(flock_holder_pids(locks, 777), vec![4242]);
         assert_eq!(flock_holder_pids(locks, 999), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn a_pass_without_a_holder_is_read_again_up_to_a_limit() {
+        const HELD: &str = "1: FLOCK  ADVISORY  WRITE 4242 103:02:777 0 EOF\n";
+        const SKIPPED: &str = "\
+1: -> FLOCK  ADVISORY  WRITE 5151 103:02:777 0 EOF
+2: FLOCK  ADVISORY  WRITE 7000 103:02:888 0 EOF
+";
+        // `passes` is what successive reads return; the last one repeats.
+        let search = |passes: &[Option<&str>]| {
+            let mut reads = 0;
+            let pids = holder_pids_with_rereads(777, || {
+                let pass = passes[reads.min(passes.len() - 1)];
+                reads += 1;
+                pass.map(str::to_string)
+            });
+            (pids, reads)
+        };
+        assert_eq!(search(&[Some(HELD)]), (vec![4242], 1), "found: one read");
+        assert_eq!(
+            search(&[Some(SKIPPED), Some(SKIPPED), Some(HELD)]),
+            (vec![4242], 3)
+        );
+        assert_eq!(
+            search(&[Some(SKIPPED)]),
+            (vec![], 1 + HOLDER_REREADS),
+            "bounded, and neither the waiter nor another file's holder is named"
+        );
+        assert_eq!(search(&[None]), (vec![], 1), "unreadable: not retried");
+    }
+
+    /// Unrelated locks taken and released while `/proc/locks` is read make
+    /// single passes miss a held lock; the re-read still names its holder.
+    /// How many single passes miss depends on the machine, so that count is
+    /// printed, not asserted.
+    ///
+    /// Ignored by default: the churn slows every file lock on the machine, and
+    /// other tests here wait on locks with short bounds. Run it alone:
+    /// `cargo test --lib unrelated_locks_churn -- --ignored --nocapture`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "churns file locks machine-wide; run alone"]
+    fn a_held_lock_names_its_holder_while_unrelated_locks_churn() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempfile::tempdir().unwrap();
+        let held_path = dir.path().join("held.lock");
+        let held = File::create(&held_path).unwrap();
+        held.lock_exclusive().unwrap();
+        let inode = lock_file_inode(&held_path).unwrap();
+        let stop = AtomicBool::new(false);
+        let (mut searches, mut single_pass_misses, mut wrong) = (0, 0, Vec::new());
+        std::thread::scope(|scope| {
+            for index in 0..4 {
+                let churned = File::create(dir.path().join(format!("churn-{index}"))).unwrap();
+                let stop = &stop;
+                scope.spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        churned.lock_exclusive().unwrap();
+                        churned.unlock().unwrap();
+                    }
+                });
+            }
+            let started = Instant::now();
+            while searches < 1000 && started.elapsed() < Duration::from_secs(1) {
+                let mut first_pass = true;
+                let pids = holder_pids_with_rereads(inode, || {
+                    let locks = std::fs::read_to_string("/proc/locks").ok()?;
+                    if std::mem::take(&mut first_pass)
+                        && flock_holder_pids(&locks, inode).is_empty()
+                    {
+                        single_pass_misses += 1;
+                    }
+                    Some(locks)
+                });
+                searches += 1;
+                if pids != [std::process::id()] {
+                    wrong.push(pids);
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        eprintln!("{single_pass_misses} of {searches} first passes missed the held lock");
+        assert!(searches > 0);
+        assert!(wrong.is_empty(), "of {searches} searches: {wrong:?}");
     }
 
     /// A held lock is not waited on forever: the wait gives up at its bound
