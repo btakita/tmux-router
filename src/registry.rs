@@ -4,7 +4,7 @@
 //! hardcoding any particular registry location.
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -648,12 +648,17 @@ fn lookup_sqlite_registry(path: &Path, key: &str) -> Result<Option<String>> {
 
 fn save_sqlite_registry(path: &Path, registry: &Registry) -> Result<()> {
     let mut conn = open_sqlite_registry(path)?;
-    let tx = conn.transaction()?;
+    // The save reads before it writes. A deferred transaction would then fail at
+    // once when another process writes in between; the busy timeout covers only
+    // the wait at `BEGIN IMMEDIATE`.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut metadata_stmt = tx.prepare("SELECT document_id FROM registry_entries")?;
     let existing_metadata_keys: Vec<String> = metadata_stmt
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(metadata_stmt);
+    #[cfg(test)]
+    tests::run_after_save_read();
     for document_id in existing_metadata_keys {
         if !registry.contains_key(&document_id) {
             tx.execute(
@@ -739,6 +744,77 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
     use tempfile::TempDir;
+
+    thread_local! {
+        static AFTER_SAVE_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Runs this thread's hook between a save's read and its first write.
+    pub(super) fn run_after_save_read() {
+        if let Some(hook) = AFTER_SAVE_READ.with(|hook| hook.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    /// Another process may write between a save's read and its first write.
+    /// SQLite then refuses the save at once, without the busy timeout, because
+    /// a transaction that has already read may not wait for the write lock. A
+    /// save must therefore take the write lock before it reads, so that the
+    /// other writer waits instead.
+    fn save_while_another_writer_runs(other_write: &'static str) {
+        let dir = TempDir::new().unwrap();
+        let reg_path = dir.path().join("state.db");
+        let mut registry = Registry::new();
+        registry.insert(
+            "doc-1".to_string(),
+            registry_entry("2026-01-01", "session-1", "doc.md"),
+        );
+        save_registry(&reg_path, &registry).unwrap();
+
+        let other = Connection::open(&reg_path).unwrap();
+        // The other writer reports a held lock at once instead of waiting.
+        other.busy_timeout(Duration::ZERO).unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        AFTER_SAVE_READ.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let outcome = other.execute_batch(other_write);
+                // Hand the connection over too: a transaction that it opened
+                // stays open while the save writes.
+                sender.send((outcome, other)).unwrap();
+            }));
+        });
+
+        registry.get_mut("doc-1").unwrap().window = "@9".to_string();
+        save_registry(&reg_path, &registry)
+            .expect("a writer between the read and the write must not fail the save");
+
+        let (outcome, other) = receiver
+            .try_recv()
+            .expect("the other writer must have run inside the save");
+        let refused = outcome.expect_err("the save must hold the write lock before it reads");
+        assert_eq!(
+            refused.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        assert_eq!(load_registry(&reg_path).unwrap()["doc-1"].window, "@9");
+        // Once the save has ended, the other writer succeeds.
+        other.execute_batch(other_write).unwrap();
+    }
+
+    #[test]
+    fn sqlite_registry_save_survives_a_write_after_its_read() {
+        save_while_another_writer_runs(
+            "INSERT INTO actor_transitions \
+             (document_id, prior_generation, new_generation, caller, reason, new_pane, timestamp) \
+             VALUES ('doc-2', 0, 1, 'test', 'test', '%2', 0)",
+        );
+    }
+
+    #[test]
+    fn sqlite_registry_save_survives_a_write_lock_taken_after_its_read() {
+        save_while_another_writer_runs("BEGIN IMMEDIATE");
+    }
 
     fn setup() -> (TempDir, PathBuf) {
         let dir = TempDir::new().unwrap();

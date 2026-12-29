@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Saving a SQLite registry waits for another writer instead of failing.**
+  `save_registry` read `registry_entries` before it wrote, in a transaction that
+  took the write lock only at the first write. When another process wrote in
+  between, SQLite refused the save at once with `database is locked`, and the
+  30-second busy timeout did not apply. The save now takes the write lock before
+  it reads.
 - **A held registry lock names its holder while other locks churn.**
   The kernel rebuilds `/proc/locks` for each `read(2)`, so an unrelated lock
   released in the middle of a pass could make that pass skip the held lock, and
